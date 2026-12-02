@@ -218,8 +218,8 @@ HISTORY = "plan-usage-history.json"
 
 
 class PlanHistory(object):
-    """Claude's own record of your plan usage: the app fetches the 5-hour ("fh") and weekly ("sd") figures about every
-    15 minutes while it runs, whether or not any session replies, and keeps them in
+    """Claude's own record of your plan usage: the app fetches the 5-hour ("fh") and weekly ("sd") figures now and then
+    (about every 15 minutes before Claude 5.11; rare since, e.g. once when it starts), and keeps them in
     <profile>/plan-usage-history.json ({"samples": [{"t": ms, "u": {"fh": 93, "sd": 100}}, ...]}). Only read."""
 
     def __init__(self, root=None):

@@ -405,6 +405,14 @@ def is_problem(label):
         s in _NEEDS_EXACT or s.startswith("needs your approval") or s.startswith("awaiting"))
 
 
+_PERMISSION = re.compile(r"^(on .+?: )?allow claude to\b", re.I)
+
+
+def is_permission(body):
+    """A permission request ("Allow Claude to run ...?", "On laptop: Allow Claude to ..."), however it's spaced."""
+    return bool(_PERMISSION.match(" ".join(body.split())))
+
+
 def classify_toast(body):
     b = " ".join(body.split())
     low = b.lower()
@@ -550,7 +558,7 @@ class Monitor(threading.Thread):
         self.last_rows = None                # last good sidebar reading
         self.usage = None                    # last model.Usage
         self.transcripts = None              # TranscriptUsage: the get_usage hook's records
-        self.history = None                  # PlanHistory: the figures Claude itself samples every ~15 minutes
+        self.history = None                  # PlanHistory: the figures Claude itself samples now and then
         self.hook_at = 0.0                   # when the newest hook reading in use was taken
         self.sample_at = 0.0                 # ... and the newest of Claude's samples
         self.ring_pct = None                 # the percentage Claude's usage ring showed last time
@@ -799,7 +807,7 @@ class Monitor(threading.Thread):
         if hooked is not None and (self.usage is None or hooked.seen_at > self.usage.seen_at):
             self.usage = hooked
             self.hook_at = hooked.seen_at
-        # Claude's own samples (every ~15 minutes while it runs, whether or not a session replies): newer than the
+        # Claude's own samples (now and then while it runs; rare since Claude 5.11): newer than the
         # hook's reading, they bring the 5-hour and weekly figures up to date. Reported 2026-11-04: with no reply
         # finishing for a while, the 5-hour figure stayed at 70% while Claude was at 91%.
         try:
@@ -986,6 +994,10 @@ class Monitor(threading.Thread):
         for nid, it in sorted(self.items.items(), key=lambda kv: -kv[1].toast.created):
             row = best_row(rows or (), it)
             if row is None:
+                if it.row_title is not None:
+                    # Its row is gone (e.g. the stand-in row of a session working without one): it's a
+                    # notification-only item again, so its card still shows; a look from before doesn't count.
+                    it.row_title, it.viewed_since = None, None
                 continue
             it.row_title = row.title
             cls = row_class(row)
@@ -1010,11 +1022,17 @@ class Monitor(threading.Thread):
                 del self.items[nid]
                 continue
             # News for a session you have open in front of you: Claude never marks it unread (you're looking at it),
-            # so there's no indicator to clear. Seeing it for a few seconds is reading it.
-            if it.kind == NEW and _norm(row.title) in open_norm:
+            # so there's no indicator to clear. Seeing it for a few seconds is reading it. The same goes for a question
+            # a session asked in its last reply (its turn has ended, so nothing is pending: no permission, no
+            # "Awaiting input"). Reported 2026-12-02: such a question stayed after the session was opened.
+            asked = it.kind == NEEDS and transcripts_read and row.title in local and row.title not in working and \
+                cls != NEEDS and not is_permission(it.toast.body)
+            if (it.kind == NEW or asked) and _norm(row.title) in open_norm:
                 if it.viewed_since is None:
                     it.viewed_since = now
                 if now - it.viewed_since >= GRACE:
+                    if asked:
+                        self.log("seen: question from %s | %s" % (row.title[:40], it.toast.body[:60]))
                     self.consumed.add(nid)
                     del self.items[nid]
                     continue
@@ -1120,23 +1138,28 @@ class Monitor(threading.Thread):
             # back whenever you switched away from the chat.
             # Only when the transcripts could be read: without them every session would look like a chat. And never a
             # permission request ("Allow Claude to ..."): only Code sessions ask those, and one whose notification title
-            # doesn't match its transcript yet (a brand-new session) mustn't be cleared by a glance.
-            chat = transcripts_read and not re.match(r"^(on .+?: )?allow claude to\b", it.toast.body.strip(), re.I) \
-                and not any(toast_matches(it.toast.title, t) for t in code_titles)
+            # doesn't match its transcript yet (a brand-new session) mustn't be cleared by a glance. A Code session's
+            # question asked in its last reply (its turn has ended) is read the same way, as for one with a row.
+            code = next((t for t in code_titles if toast_matches(it.toast.title, t)), None)
+            chat = transcripts_read and not is_permission(it.toast.body) and (
+                code is None or (code in local and code not in working))
             if seen is not None:
                 if it.kind == NEEDS and not chat:
                     if _norm(seen) not in {_norm(t) for t in snap.open_needs}:     # once, however it's spelled
                         snap.open_needs.append(seen)
+                    it.viewed_since = None       # not readable by looking right now (e.g. its turn is under way)
                     continue
                 # News for it: seeing it for a few seconds is reading it, as for a session with a row.
                 if it.viewed_since is None:
                     it.viewed_since = now
                 if now - it.viewed_since >= GRACE:
                     for nid, other in list(self.items.items()):
-                        if other.row_title is None and (other.kind != NEEDS or chat) and _norm(other.toast.title) == \
-                                _norm(it.toast.title):
+                        if other.row_title is None and (other.kind != NEEDS or (
+                                chat and not is_permission(other.toast.body))) and \
+                                _norm(other.toast.title) == _norm(it.toast.title):
                             if other.kind == NEEDS:
-                                self.log("seen: chat %s | %s" % (other.toast.title[:40], other.toast.body[:60]))
+                                self.log("seen: %s %s | %s" % ("chat" if code is None else "question from",
+                                                               other.toast.title[:40], other.toast.body[:60]))
                             self.consumed.add(nid)
                             del self.items[nid]
                 continue

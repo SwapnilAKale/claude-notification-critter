@@ -569,7 +569,7 @@ class MonitorScenarios(unittest.TestCase):
 
     def test_claudes_own_samples_keep_the_figures_current(self):
         # Reported 2026-11-04: no reply had finished for a while, so the 5-hour figure stayed at 70% while Claude
-        # was at 91%. Claude samples both figures every ~15 minutes on its own.
+        # was at 91%. Claude samples both figures on its own now and then (rarely since Claude 5.11).
         w = self.world
         now = M.time.time()
         w.hooked = model.Usage(70, "5-hour limit", now + 1260, now - 600, [("Weekly · all models", 97, now + 7200)])
@@ -950,12 +950,136 @@ class MonitorScenarios(unittest.TestCase):
 
     def test_a_permission_request_is_never_taken_for_a_chats_question(self):
         # A brand-new Code session's notification title may not match its transcript yet; its permission request still
-        # waits for an answer.
+        # waits for an answer, however Claude words or spaces it.
+        for i, body in enumerate(("Allow Claude to run npm test?", "On laptop: Allow Claude to edit a.py?",
+                                  "On laptop:\nAllow Claude to edit a.py?", "On laptop:  Allow Claude to run x?")):
+            if i:
+                self.tearDown()                          # restore the real clock etc. first, then a fresh world
+                self.setUp()
+            w = self.world
+            w.rows, w.local = [("Fix login", "Idle")], {"Fix login"}
+            self.poll()
+            w.toast("Brand new session", body)
+            w.open = ["Brand new session"]
+            self.assertEqual(self.poll().open_needs, ["Brand new session"], body)
+            self.poll(M.GRACE + 1)
+            w.open = []
+            self.assertEqual(self.poll().needs_me, 1, body)
+
+    def test_a_question_asked_at_the_end_of_a_turn_is_read_once_opened(self):
+        # Reported 2026-12-02: a session ended its reply with a question ("want me to commit ...?"); the card stayed
+        # after the session was opened. Its turn has ended, nothing is pending: looking at it is reading it.
         w = self.world
-        w.rows, w.local = [("Fix login", "Idle")], {"Fix login"}
+        w.rows, w.local = [("Parakeet model word recognition", "Idle")], {"Parakeet model word recognition"}
         self.poll()
-        w.toast("Brand new session", "Allow Claude to run npm test?")
-        w.open = ["Brand new session"]
+        w.toast("SwapnilAKale/Confab · Parakeet model word recognition",
+                "want me to commit the word-list and updater work to main?")
+        s = self.poll()
+        self.assertEqual((s.needs_me, [c.title for c in s.cards]), (1, ["Parakeet model word recognition"]))
+        w.open = ["Parakeet model word recognition"]     # already open when it finished: its row stays Idle
+        self.poll()
+        self.poll(M.GRACE + 1)
+        w.open = []
+        s = self.poll()
+        self.assertEqual((s.level, s.needs_me, s.cards), (model.IDLE, 0, []))
+
+    def look_then_leave(self, title, seconds=M.GRACE + 1):
+        self.world.open = [title]
+        self.poll()
+        self.poll(seconds)
+        self.world.open = []
+        return self.poll()
+
+    def test_a_question_while_the_turn_is_under_way_is_not_read_by_looking(self):
+        # The sidebar may not show "Awaiting input" yet; the transcript says the turn is still under way.
+        w = self.world
+        w.rows, w.local, w.working = [("Deploy", "Running")], {"Deploy"}, {"Deploy"}
+        self.poll()
+        w.toast("Deploy", "Which environment: staging or production?")
+        self.assertEqual(self.look_then_leave("Deploy").needs_me, 1)
+
+    def test_a_question_shown_awaiting_input_is_not_read_by_looking(self):
+        # Even if the transcript has caught up with nothing, "Awaiting input" means Claude is waiting on you.
+        w = self.world
+        w.rows, w.local = [("Deploy", "Awaiting input")], {"Deploy"}
+        self.poll()
+        w.toast("Deploy", "Which environment: staging or production?")
+        s = self.look_then_leave("Deploy")
+        # the card still carries the question itself (not just the row's "Awaiting input"): the notification was kept
+        self.assertEqual((s.needs_me, [c.detail for c in s.cards]), (1, ["Which environment: staging or production?"]))
+
+    def test_a_permission_request_with_a_sidebar_row_is_not_read_by_looking(self):
+        w = self.world
+        w.rows, w.local = [("Deploy", "Idle")], {"Deploy"}
+        self.poll()
+        w.toast("Deploy", "Allow Claude to run npm test?")
+        self.assertEqual(self.look_then_leave("Deploy").needs_me, 1)
+
+    def test_without_the_transcripts_no_question_is_read_by_looking(self):
+        # An ordinary question, for a session with a row and for one without (a chat, as far as we could tell).
+        w = self.world
+        w.rows, w.local = [("Parakeet", "Idle")], {"Parakeet"}
+        self.poll()
+        self.m.transcripts.ok = False
+        w.toast("Parakeet", "want me to commit the word-list?")
+        w.toast("Weather chat", "Claude needs your input to continue")
+        self.assertEqual(self.look_then_leave("Parakeet").needs_me, 2)
+        self.assertEqual(self.look_then_leave("Weather chat").needs_me, 2)
+
+    def test_a_look_from_before_a_chat_became_unreadable_does_not_count(self):
+        # A chat looked at for a moment, then the transcripts couldn't be read for a while (nothing is read by looking
+        # then); once they can, reading the question takes a fresh look.
+        w = self.world
+        w.rows, w.local = [("Other", "Idle")], {"Other"}
+        self.poll()
+        w.toast("Weather chat", "Claude needs your input to continue")
+        w.open = ["Weather chat"]
+        self.poll()
+        self.poll(2)                                   # 2 s of looking
+        self.m.transcripts.ok = False
+        self.poll(5)
+        self.m.transcripts.ok = True
+        self.poll(0.5)                                 # only half a second of looking since
+        w.open = []
+        self.assertEqual(self.poll().needs_me, 1)
+
+    def test_a_question_survives_its_stand_in_row_going_away(self):
+        # A session working without a sidebar row gets a stand-in row; its notification was tied to it. When the turn
+        # ends the stand-in goes, and the card must still show (it used to vanish).
+        w = self.world
+        w.rows, w.local, w.working = [("Other", "Idle")], {"Other", "Deploy"}, {"Deploy"}
+        self.poll()
+        w.toast("Deploy", "want me to deploy now?")
+        self.assertEqual(self.poll().needs_me, 1)
+        w.working = set()
+        s = self.poll()
+        self.assertEqual((s.needs_me, [c.title for c in s.cards]), (1, ["Deploy"]))
+
+    def test_a_look_from_before_the_session_got_busy_again_does_not_count(self):
+        # A session without a sidebar row: looked at for a moment, then it carried on working while you stayed; once
+        # its turn ends again, reading its question takes a fresh look.
+        w = self.world
+        w.rows, w.local = [("Other", "Idle")], {"Other", "Deploy"}
+        self.poll()
+        w.toast("Deploy", "want me to deploy now?")
+        w.open = ["Deploy"]
+        self.poll()
+        self.poll(2)                                   # 2 s of looking
+        w.working = {"Deploy"}
+        self.poll(5)                                   # it's working again
+        w.working = set()
+        self.poll(0.5)                                 # its turn ended: only half a second of looking since
+        w.open = []
+        self.assertEqual(self.poll().needs_me, 1)
+
+    def test_a_question_still_pending_is_not_read_by_looking(self):
+        # A question asked mid-turn (Claude shows "Awaiting input", the turn is still under way) waits for an answer.
+        w = self.world
+        w.rows, w.local, w.working = [("Deploy", "Running")], {"Deploy"}, {"Deploy"}
+        self.poll()
+        w.toast("Deploy", "Which environment: staging or production?")
+        w.rows = [("Deploy", "Awaiting input")]
+        w.open = ["Deploy"]
         self.poll()
         self.poll(M.GRACE + 1)
         w.open = []

@@ -70,7 +70,7 @@ finished, the first over 5 minutes ago, without the usage reading the hook write
 what it has evidence for: not using Claude for a while, a compaction or a refused request (neither is a reply) never
 counts. A problem is announced once: it counts as fixed only when a reading shows it working again (the sidebar's
 rows read, the ring readable, a new usage reading...), not just because it went out of sight while Claude was behind
-another app. Each break and recovery is also logged. (Claude's own usage file stopped getting new samples on 2026-11-19, with
+another app. Each break and recovery is also logged. (Claude's own usage file has had new samples only rarely since 2026-11-19, with
 Claude 5.11; that's noted in the log, not raised: Claude never promised that file.)
 
 ## Notification access
@@ -309,7 +309,9 @@ Details: [RECON.md](RECON.md).
 - **Projects Overview groups aren't used.** Your Projects have no Overview pane in this Claude version, so project
   activity comes from Claude's notifications instead.
 - **Notification-only items** (e.g. a project thread that isn't in the sidebar) clear when the notification leaves
-  Action Center or when you open Claude from the blob, since there's no other indicator to follow for them.
+  Action Center or when you open Claude from the blob, since there's no other indicator to follow for them. A
+  chat's question, and a question a Code session asked at the end of its reply, also clear once you've had that
+  chat or session open in front of you for 3 seconds (see **A chat's question** below).
 - **A request for you is over once its session carries on.** If a session's transcript shows a new request to the API
   after it asked for your permission, a question or a plan, it got its answer, so that card goes even if the sidebar
   or the notification never says so. Claude cuts long session titles short in its notifications ("Local Voice setup
@@ -360,8 +362,10 @@ Details: [RECON.md](RECON.md).
   tell you more than a glance at Claude, and chats running on the chat tab don't make it work either.
 - **A chat's question** ("Claude needs your input to continue") does show as a card. A chat has no status to say
   it was answered, and Claude never takes the notification out of Action Center. So the card goes once you've had
-  that chat open in front of you for 3 seconds (or click it). A Code session's question stays until it's answered.
-  This needs Claude Code's transcripts to tell the two apart; without them, nothing is cleared by looking. If Claude
+  that chat open in front of you for 3 seconds (or click it). The same goes for a question a Code session asked at
+  the end of its reply ("want me to commit ...?"): its turn has ended, so nothing is waiting. A permission request,
+  or a question Claude shows as "Awaiting input" while the turn is still under way, stays until it's answered. This
+  needs Claude Code's transcripts to tell these apart; without them, nothing is cleared by looking. If Claude
   renames a chat after its notification, the titles no longer match and only a click clears the card.
 - **Usage while chatting:** chats report no usage anywhere the critter can read. Claude Code writes a reading only
   when a Code session finishes a reply, Claude's own samples are rare, and the ring sits only beside a Code
