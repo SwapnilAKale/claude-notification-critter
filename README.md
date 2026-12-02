@@ -217,13 +217,13 @@ only grows, so a higher figure on the ring with the same reset time counts as ne
 since the blob started. After a reset (when the blob doesn't know the new window's reset time yet), the ring's figure
 counts if it resets within one window from now and was first shown after that reset.
 
-Between replies, Claude's own samples keep both figures current: the app fetches the 5-hour and weekly figures about
-every 15 minutes while it runs, whether or not any session replies, and keeps them in
-`%LOCALAPPDATA%\Claude-Data\<profile>\plan-usage-history.json`, which the blob reads (only reads). A sample newer
-than the last hook reading updates those two figures; a limit whose reset time had passed by then has reset, and its
-next reset time shows again with the next reply or the ring (the weekly limit resets at the same time a week
-on, so its time is carried forward). So the meter is at most about 15 minutes behind even when no reply
-finishes for a long time (a long turn, every session stopped at the limit).
+Between replies, Claude's own samples can bring both figures up to date. The app keeps the 5-hour and weekly
+figures in `%LOCALAPPDATA%\Claude-Data\<profile>\plan-usage-history.json`, which the blob reads (only reads). It
+used to add one about every 15 minutes while it ran; since Claude 5.11 they're rare (seen 2026-12-02: one when
+Claude started, the one before hours earlier), and one older than 30 minutes isn't used. A sample newer than the
+last hook reading updates those two figures; a limit whose reset time had passed by then has reset, and its next
+reset time shows again with the next reply or the ring (the weekly limit resets at the same time a week on, so its
+time is carried forward). So between replies the meter can be well behind; the panel's "as of" age says how much.
 
 No model is involved (Claude Code makes the call itself, not Claude), and the result isn't fed back into the
 conversation; Claude Code just records it in that session's transcript under `~/.claude/projects`. The blob reads
@@ -358,6 +358,15 @@ Details: [RECON.md](RECON.md).
   while it's on its Claude tab, but only every few minutes while it's on the Code tab (seen: 4 minutes for a
   10-second answer). It marks nothing when it does find out (no unread label, no notification). So the blob couldn't
   tell you more than a glance at Claude, and chats running on the chat tab don't make it work either.
+- **A chat's question** ("Claude needs your input to continue") does show as a card. A chat has no status to say
+  it was answered, and Claude never takes the notification out of Action Center. So the card goes once you've had
+  that chat open in front of you for 3 seconds (or click it). A Code session's question stays until it's answered.
+  This needs Claude Code's transcripts to tell the two apart; without them, nothing is cleared by looking. If Claude
+  renames a chat after its notification, the titles no longer match and only a click clears the card.
+- **Usage while chatting:** chats report no usage anywhere the critter can read. Claude Code writes a reading only
+  when a Code session finishes a reply, Claude's own samples are rare, and the ring sits only beside a Code
+  session. So once a chat is seen running after the last reading, the panel's usage heading says "may be behind:
+  chats ran since" instead of showing the old figures as current.
 - **Errors:** Claude shows 166 different titles (in 6.28899) for what went wrong ("Connection lost", "Session was
   interrupted", ...). Where a row's status has its own icon (older Claude versions), any label that isn't a known
   status or a pull-request state is shown as a problem card in Claude's own words. Since Claude 5.11 a status is plain

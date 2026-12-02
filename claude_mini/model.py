@@ -137,6 +137,7 @@ class Snapshot(object):
         self.open_needs = []       # sessions waiting on you that are open in Claude right now (not counted)
         self.paused = 0            # sessions stopped at a full plan limit, resuming by themselves after the reset
         self.usage = None          # Usage, while Claude has shown one and it hasn't reset since
+        self.usage_behind = False  # a chat ran since that reading (chats report no usage): the figures may be behind
         self.contexts = []         # Context of the sessions that replied lately, newest first
         self.cloud = []            # (title, state shown, class: needs / new / working / idle) of cloud sessions
         self.health = []           # (key, what stopped working and what still works): a source of the reading broke
@@ -188,7 +189,7 @@ class Snapshot(object):
         return (self.level, self.needs_me, self.finished, self.new, self.working, self.background, self.paused,
                 tuple(self.warnings),
                 tuple(self.needs_titles), self.claude_running, tuple(c.ident() for c in self.cards),
-                self.usage.ident() if self.usage else None, tuple((c.title, c.pct, c.cache_until and int(c.cache_until // 60), c.cache_ok, c.compacted) for c in self.contexts),
+                self.usage.ident() if self.usage else None, self.usage_behind, tuple((c.title, c.pct, c.cache_until and int(c.cache_until // 60), c.cache_ok, c.compacted) for c in self.contexts),
                 tuple(self.cloud), tuple(self.health), self.asleep)
 
 

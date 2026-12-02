@@ -156,7 +156,8 @@ class CardPanel(Window):
                          FOOTER * s, 11 * s, G.argb(205, 255, 255, 255), align=0)
             y += FOOTER * s
         if usage_rows:
-            y = self._usage(cv, snap.usage, usage_rows, x0, y + 4 * s, inner, s, now)
+            y = self._usage(cv, snap.usage, usage_rows, x0, y + 4 * s, inner, s, now,
+                            behind=getattr(snap, "usage_behind", False))
         if snap.contexts:
             y = self._contexts(cv, snap.contexts, x0, y + (0 if usage_rows else 4 * s), inner, s, divider=not usage_rows)
         if snap.cloud:
@@ -185,13 +186,14 @@ class CardPanel(Window):
             cv.draw_text(c.detail, tx, y + 42 * s, tw, 32 * s, 11.5 * s, G.hexc("E7E5E1"), align=0, valign=0,
                          wrap=True)
 
-    def _usage(self, cv, u, rows, x, y, w, s, now):
+    def _usage(self, cv, u, rows, x, y, w, s, now, behind=False):
         """Plan usage: a heading, then per limit its name, "25%  ·  resets in 2 days" and a bar."""
         from .blob import meter_color
         cv.fill_rects([(x + 4 * s, y, w - 8 * s, max(1, int(s)))], G.argb(40, 255, 255, 255))
         cv.draw_text("Plan usage", x + 4 * s, y + 6 * s, w - 8 * s, 16 * s, 11 * s, G.argb(205, 255, 255, 255),
                      bold=True, align=0)
-        age = u.age_text(now)
+        # A chat ran since this reading (chats report no usage): say so rather than show old figures as current.
+        age = "may be behind: chats ran since" if behind else u.age_text(now)
         if age:
             cv.draw_text(age, x + 4 * s, y + 6 * s, w - 8 * s, 16 * s, 11 * s, G.argb(205, 255, 255, 255), align=2)
         y += (USAGE_HEAD - 4) * s

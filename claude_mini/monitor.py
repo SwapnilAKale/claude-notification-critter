@@ -558,6 +558,7 @@ class Monitor(threading.Thread):
         self.last_reset = {}                 # limit kind -> when it last reset, as far as the readings tell
         self.code_rows = None                # last Code-tab reading (the chat tab lists only project sessions)
         self.not_statuses = set()            # row texts taken for subtitles, not statuses (logged once each)
+        self.chat_ran_at = 0.0               # when a chat was last seen writing a reply (it reports no usage)
         self.titles_from = None              # the Claude.exe whose installed files the error titles were read from
         self.last_open = set()
         self.unreadable_since = None
@@ -845,6 +846,15 @@ class Monitor(threading.Thread):
             others = set()
             for r in reading.rows:
                 r.status = plain_status(r, others)
+            # A chat writing a reply (the chat tab shows it "Running") uses the plan, but reports no usage anywhere the
+            # critter can read: the figures may be behind from then on (reported 2026-12-02: the 5-hour figure
+            # stood still while chatting).
+            if chat_tab:
+                known = set(local) | {r.title for r in self.code_rows or ()}
+                if any(classify_status(r.status) == WORKING and r.title not in known for r in reading.rows):
+                    if self.usage is not None and self.chat_ran_at <= self.usage.seen_at:
+                        self.log("a chat is running: usage figures may be behind from now on")
+                    self.chat_ran_at = now
             new = others - self.not_statuses
             if new and len(self.not_statuses) < 500:
                 self.not_statuses |= new
@@ -873,6 +883,7 @@ class Monitor(threading.Thread):
             # The sidebar can't be read (Claude closed to the tray, minimized, the sidebar hidden, a changed layout):
             # the last reading, kept current by the transcripts.
             self.last_rows = with_transcript_turns(self.last_rows, working, local, demote=True)
+        snap.usage_behind = snap.usage is not None and self.chat_ran_at > self.usage.seen_at
         # Which sessions are open in Claude's panes comes from their headers, not the sidebar: taken from every complete
         # reading, rows readable or not (reported 2026-11-25: with Claude 6's sidebar unreadable, the open list froze
         # empty and a permission card for the session on screen kept saying it needed you). On the chat tab only what
@@ -1090,6 +1101,8 @@ class Monitor(threading.Thread):
                 snap.working = 1
 
         # ----- toasts for sessions the sidebar doesn't list -----
+        # Code sessions: those with a transcript, and those seen on the Code tab (cloud ones have no transcript here).
+        code_titles = set(local) | {r.title for r in self.code_rows or ()}
         unmatched = {}                       # one entry per thread: its most urgent, then newest, toast
         for it in sorted(self.items.values(), key=lambda i: -i.toast.created):
             if it.row_title is None:
@@ -1101,8 +1114,17 @@ class Monitor(threading.Thread):
             # Its session is open in front of you (no sidebar row to say so, e.g. while the rows can't be read):
             # you're looking at it, as for a row.
             seen = next((t for t in open_titles if toast_matches(it.toast.title, t)), None)
+            # A chat (not a Code session) has no status to say it was answered, and Claude never takes its
+            # notification out of Action Center: having it open in front of you for a few seconds is reading it.
+            # Reported 2026-12-02: a chat's "needs your input" card cleared only by clicking the critter, and came
+            # back whenever you switched away from the chat.
+            # Only when the transcripts could be read: without them every session would look like a chat. And never a
+            # permission request ("Allow Claude to ..."): only Code sessions ask those, and one whose notification title
+            # doesn't match its transcript yet (a brand-new session) mustn't be cleared by a glance.
+            chat = transcripts_read and not re.match(r"^(on .+?: )?allow claude to\b", it.toast.body.strip(), re.I) \
+                and not any(toast_matches(it.toast.title, t) for t in code_titles)
             if seen is not None:
-                if it.kind == NEEDS:
+                if it.kind == NEEDS and not chat:
                     if _norm(seen) not in {_norm(t) for t in snap.open_needs}:     # once, however it's spelled
                         snap.open_needs.append(seen)
                     continue
@@ -1111,8 +1133,10 @@ class Monitor(threading.Thread):
                     it.viewed_since = now
                 if now - it.viewed_since >= GRACE:
                     for nid, other in list(self.items.items()):
-                        if other.row_title is None and other.kind != NEEDS and _norm(other.toast.title) == \
+                        if other.row_title is None and (other.kind != NEEDS or chat) and _norm(other.toast.title) == \
                                 _norm(it.toast.title):
+                            if other.kind == NEEDS:
+                                self.log("seen: chat %s | %s" % (other.toast.title[:40], other.toast.body[:60]))
                             self.consumed.add(nid)
                             del self.items[nid]
                 continue

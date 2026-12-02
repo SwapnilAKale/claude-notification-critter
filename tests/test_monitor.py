@@ -907,6 +907,91 @@ class MonitorScenarios(unittest.TestCase):
         s = self.poll()
         self.assertEqual((s.level, s.working), (model.WORKING, 1))
 
+    def test_a_chats_question_is_read_once_it_has_been_open_in_front_of_you(self):
+        # Reported 2026-12-02: a chat's "needs your input" card cleared only by clicking the critter, and came back
+        # whenever you switched away. Claude never takes a chat's notification out of Action Center, and a chat has no
+        # status to say it was answered: having it open in front of you is reading it.
+        w = self.world
+        w.rows, w.local = [("Fix login", "Idle")], {"Fix login"}
+        self.poll()
+        w.toast("Indian AI startups for cold emailing", "Claude needs your input to continue")
+        s = self.poll()
+        self.assertEqual((s.needs_me, [c.title for c in s.cards]), (1, ["Indian AI startups for cold emailing"]))
+        w.open = ["Indian AI startups for cold emailing"]          # you open the chat
+        self.assertEqual(self.poll().needs_me, 0)
+        self.poll(M.GRACE + 1)
+        w.open = ["Fix login"]                                     # and move on
+        s = self.poll()
+        self.assertEqual((s.level, s.needs_me, s.cards), (model.IDLE, 0, []))
+
+    def test_a_chat_seen_only_in_passing_still_needs_you(self):
+        w = self.world
+        w.rows, w.local = [("Fix login", "Idle")], {"Fix login"}
+        self.poll()
+        w.toast("Weather chat", "Claude needs your input to continue")
+        self.poll()
+        w.open = ["Weather chat"]
+        self.poll(1)                                               # less than GRACE
+        w.open = []
+        self.assertEqual(self.poll(1).needs_me, 1)
+
+    def test_a_code_sessions_question_is_not_read_by_looking_at_it(self):
+        # A Code session's question or permission is over only once answered (its row, or its notification leaving).
+        w = self.world
+        w.rows, w.local = [("Fix login", "Idle")], {"Fix login", "Deploy"}
+        self.poll()
+        w.toast("Deploy", "Allow Claude to run npm test?")             # no sidebar row for it right now
+        w.open = ["Deploy"]
+        s = self.poll()
+        self.assertEqual((s.needs_me, s.open_needs), (0, ["Deploy"]))
+        self.poll(M.GRACE + 1)
+        w.open = []
+        self.assertEqual(self.poll().needs_me, 1)
+
+    def test_a_permission_request_is_never_taken_for_a_chats_question(self):
+        # A brand-new Code session's notification title may not match its transcript yet; its permission request still
+        # waits for an answer.
+        w = self.world
+        w.rows, w.local = [("Fix login", "Idle")], {"Fix login"}
+        self.poll()
+        w.toast("Brand new session", "Allow Claude to run npm test?")
+        w.open = ["Brand new session"]
+        self.poll()
+        self.poll(M.GRACE + 1)
+        w.open = []
+        self.assertEqual(self.poll().needs_me, 1)
+
+    def test_without_the_transcripts_no_question_is_taken_for_a_chats(self):
+        # Without the transcripts the critter can't tell a chat from a Code session: nothing is read by looking.
+        w = self.world
+        w.rows = [("Fix login", "Idle")]
+        self.poll()
+        self.m.transcripts.ok = False
+        w.toast("Deploy", "Allow Claude to run npm test?")
+        w.open = ["Deploy"]
+        self.poll()
+        self.poll(M.GRACE + 1)
+        w.open = []
+        self.assertEqual(self.poll().needs_me, 1)
+
+    def test_usage_may_be_behind_once_a_chat_ran(self):
+        # Reported 2026-12-02: the 5-hour figure stood still while chatting. Chats report no usage anywhere the critter
+        # can read, so once one runs after the last reading the panel says the figures may be behind.
+        w = self.world
+        w.local = {"Fix login"}
+        w.hooked = model.Usage(40, "5-hour limit", self.clock.t + 3600, self.clock.t)
+        w.sidebar_visible, w.chat_tab = False, True
+        w.plain_rows = [("Weather chat", ()), ("Fix login", ("Running",))]
+        s = self.poll()
+        self.assertFalse(s.usage_behind)                            # a Code session running reports its usage
+        w.plain_rows = [("Weather chat", ("Running",))]
+        s = self.poll()
+        self.assertTrue(s.usage_behind)
+        w.hooked = model.Usage(45, "5-hour limit", self.clock.t + 3600, self.clock.t + 5)   # a newer reading
+        w.plain_rows = [("Weather chat", ())]
+        s = self.poll(10)
+        self.assertFalse(s.usage_behind)
+
     def test_chat_tab_remembers_code_sessions_it_doesnt_list(self):
         w = self.world
         w.rows = [("Voice plugin", "Running"), ("Claude mini", "Running"), ("Old one", "Unread response")]
