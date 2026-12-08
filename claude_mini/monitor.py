@@ -28,6 +28,9 @@ from .uia import Row, UiaReader
 from .usage import PlanHistory, TranscriptUsage, merge_sample, window_kind
 
 POLL = 1.0
+REST_S = 3600            # a question left at the end of a finished reply is let go this long after it (its prompt cache
+                         # is cold by then)
+SWITCH_S = 5.0           # after leaving the chat tab its list may stay in the sidebar for a moment
 GRACE = 3.0              # on the chat tab, give the Code toggle's summary this long to catch up with a toast
 WARN_AFTER = 4.0         # a problem only becomes a visible warning if it lasts this long
 MOVED_ON_SLACK = 2.0     # a request this soon after a toast may be the one that asked
@@ -53,7 +56,8 @@ _NEEDS_EXACT = {"awaiting input", "awaiting answer", "needs input", "needs you",
                 "waiting for your answer", "plan ready for review", "plan ready", "needs your input"}
 _NEW_EXACT = {"unread response", "ready for review", "unread activity", "unread"}
 _WORKING_EXACT = {"running", "using the browser", "working", "landing", "starting", "compacting"}
-_IDLE_EXACT = {"idle", "done", "resolved", "archived", "stopped", "completed"}
+_IDLE_EXACT = {"idle", "done", "resolved", "archived", "stopped", "completed",
+               "loading"}     # a row still being drawn (seen 2026-12-08 for a brand-new session)
 # Pull-request states Claude can show instead of a status ("#12 · Open"); not something you need to act on.
 _PR_LABELS = {"no pull request", "open", "draft", "approved", "changes requested", "merge conflicts", "queued",
               "merged", "closed"}
@@ -413,6 +417,13 @@ def is_permission(body):
     return bool(_PERMISSION.match(" ".join(body.split())))
 
 
+def is_question(body):
+    """A question or a plain "needs your input", not a permission, a plan or an error. Whether something is really
+    waiting on the answer, only the session's transcript tells (TranscriptUsage.ended)."""
+    b = " ".join(body.split())
+    return classify_toast(b) == NEEDS and not is_permission(b) and (b.endswith("?") or not _ERROR_WORDS.search(b))
+
+
 def classify_toast(body):
     b = " ".join(body.split())
     low = b.lower()
@@ -485,28 +496,42 @@ def chat_tab_rows(listed, remembered, aggregate, local=()):
     return list(listed) + [_Remembered(r, cap) for r in remembered or () if _norm(r.title) not in titles]
 
 
-def with_transcript_turns(rows, working, local=(), demote=True):
+def with_transcript_turns(rows, working, local=(), demote=True, busy=()):
     """Rows with what the transcripts say, Claude Code's own record of each local session (sturdier than Claude's
     screen, which every update may change): a session with a turn under way is working, listed or not. With `demote`
     (Claude's screen can't be read right now, or shows no status: the chat tab, Claude closed to the tray, a changed
     layout) a local session (`local`: titles the transcripts speak for) shown as working whose turn has ended isn't any
     more. Cloud sessions have no transcript and keep their row. Questions, permissions and news come from Claude's
-    notifications. Reported 2026-11-19: on the chat tab the critter never showed a Code session working."""
-    out, titles = [], set()
-    for r in rows or ():
-        titles.add(_norm(r.title))
-        cls = classify_status(r.status)
-        if r.title in working and cls in (IDLE, WORKING):
-            r.status = "Running"
-        elif demote and r.title in local and r.title not in working and cls == WORKING:
-            r.status = "Idle"
-        out.append(r)
+    notifications. Reported 2026-11-19: on the chat tab the critter never showed a Code session working.
+
+    `working`: title -> how many sessions of that title are working. Only that many rows are, when titles repeat: the
+    ones Claude shows working first, then one whose news waits for its background work (title in `busy`), then idle
+    ones (seen 2026-12-08: one busy session made all seven of its name "working")."""
+    out, left = list(rows or ()), dict(working)
+    titles = {_norm(r.title) for r in out}
+    for r in out:
+        r.held = False
+        if classify_status(r.status) == WORKING:
+            if left.get(r.title, 0) > 0:
+                left[r.title] -= 1
+                r.status = "Running"
+            elif demote and r.title in local:
+                r.status = "Idle"
+    for want in (NEW, IDLE):
+        for r in out:
+            if left.get(r.title, 0) > 0 and classify_status(r.status) == want and (want == IDLE or r.title in busy):
+                left[r.title] -= 1
+                if want == IDLE:
+                    r.status = "Running"
+                else:
+                    r.held = True
     out.extend(Row("Running", t, False) for t in sorted(working) if _norm(t) not in titles)
     return out
 
 
 def row_class(row):
-    cls = classify_status(row.status)
+    # `rest`: what "Awaiting input" amounts to on a reply that has ended (Monitor._let_rest)
+    cls = row.rest if row.rest is not None else classify_status(row.status)
     cap = getattr(row, "cap", None)
     if cap is not None and _RANK.get(cls, 0) > _RANK.get(cap, 0):
         return IDLE                      # the Code toggle says nothing that urgent is left
@@ -523,7 +548,7 @@ def best_row(rows, item):
     if len(matches) <= 1:
         return matches[0] if matches else None
     order = {item.kind: 0, WORKING: 1}
-    return min(matches, key=lambda r: order.get(classify_status(r.status), 2))
+    return min(matches, key=lambda r: order.get(row_class(r), 2))
 
 
 class _Item(object):
@@ -566,6 +591,9 @@ class Monitor(threading.Thread):
         self.last_reset = {}                 # limit kind -> when it last reset, as far as the readings tell
         self.code_rows = None                # last Code-tab reading (the chat tab lists only project sessions)
         self.not_statuses = set()            # row texts taken for subtitles, not statuses (logged once each)
+        self.chat_listed = (0.0, frozenset())    # when the chat tab was last read, and the titles it listed
+        self.looking = {}                    # title of a session that left a question -> since when it's open before you
+        self.rested = {}                     # ... -> the turn end whose question you've seen
         self.chat_ran_at = 0.0               # when a chat was last seen writing a reply (it reports no usage)
         self.titles_from = None              # the Claude.exe whose installed files the error titles were read from
         self.last_open = set()
@@ -752,6 +780,26 @@ class Monitor(threading.Thread):
             self.log("can't read Claude's error titles from its files (%s): using the %d built in" % (
                 why, len(_ERROR_TITLES)))
 
+    def _let_rest(self, rows, ended, open_norm, now):
+        """Sessions Claude labels "Awaiting input" although their reply has ended (`ended`, from the transcripts) wait on
+        nothing: no permission, no question asked mid-turn. Since Claude 18 the label also means "the reply left
+        something for you to answer", and stays until you do. That's finished news: read once the session has been open
+        in front of you for GRACE, and let go after REST_S even if you never open it. Reported 2026-12-08: two such
+        sessions said "Waiting for you" for a day. A label with an error stays a problem."""
+        for title in [t for t in self.looking if _norm(t) not in open_norm or t not in ended]:
+            del self.looking[title]
+        for title, at in ended.items():
+            if _norm(title) in open_norm and self.rested.get(title) != at and \
+                    now - self.looking.setdefault(title, now) >= GRACE:
+                self.rested[title] = at
+        if len(self.rested) > 500:
+            self.rested = {t: at for t, at in self.rested.items() if ended.get(t) == at}
+        for r in rows or ():
+            r.rest = None
+            if r.title in ended and r.env != "Cloud" and classify_status(r.status) == NEEDS and not is_problem(r.status):
+                over = self.rested.get(r.title) == ended[r.title] or now - ended[r.title] >= REST_S
+                r.rest = IDLE if over else NEW
+
     # ---------- one reading ----------
     def _poll(self):
         snap = model.Snapshot()
@@ -793,12 +841,15 @@ class Monitor(threading.Thread):
             # 2026-11-27: the critter celebrated while a session's checkers were still running).
             busy = self.transcripts.background(now)
             working = working | set(busy)
+            counts = self.transcripts.working_counts(now)
             local = self.transcripts.local_titles()
             transcripts_read = self.transcripts.ok
+            # Without the transcripts nothing proves that a reply has ended.
+            ended = self.transcripts.ended(now) if transcripts_read else {}
         except Exception:
             traceback.print_exc()
             hooked, activity, limit_stops, working, local, busy = None, [], {}, set(), set(), {}
-            transcripts_read = False
+            counts, ended, transcripts_read = {}, {}, False
         snap.background = sum(busy.values())
         if busy != getattr(self, "_last_busy", {}):
             self._last_busy = dict(busy)
@@ -873,30 +924,40 @@ class Monitor(threading.Thread):
                 self.log("cloud rows: " + (cloud or "-"))      # status icon / caption state, as Claude shows them
             for r in reading.rows:
                 r.status = cloud_status(r)
-            if not (reading.mode_found and reading.code_selected is True):
+            # Just after you leave the chat tab, the switch already says Code while the sidebar still lists the chats:
+            # still the chat tab's list, or every Code session would be forgotten for a moment (seen 2026-12-08: the
+            # critter went quiet and lit up again on each switch).
+            listed = frozenset(_norm(r.title) for r in reading.rows)
+            if chat_tab:
+                self.chat_listed = (now, listed)
+            switching = not chat_tab and bool(listed) and now - self.chat_listed[0] <= SWITCH_S and \
+                listed <= self.chat_listed[1]
+            if switching or not (reading.mode_found and reading.code_selected is True):
                 # The chat tab, or a reading that can't tell which tab is showing (the Claude | Code switch not found
                 # for a moment): chats look just like Code sessions, so only rows already known from the Code tab count.
                 # Reported 2026-11-26: such a reading on the chat tab took two chats for Code sessions, and from then on
                 # the chat tab kept them as "Ran into a problem".
                 self.last_rows = with_transcript_turns(
                     chat_tab_rows(reading.rows, self.code_rows, reading.aggregate if chat_tab else "", local),
-                    working, local, demote=not (chat_tab and reading.aggregate))
+                    counts, local, demote=not (chat_tab and reading.aggregate), busy=busy)
             else:
                 self.code_rows = reading.rows
-                self.last_rows = with_transcript_turns(reading.rows, working, local, demote=False)
+                self.last_rows = with_transcript_turns(reading.rows, counts, local, demote=False, busy=busy)
             self.unreadable_since = None
         else:
             if self.unreadable_since is None:
                 self.unreadable_since = now
             # The sidebar can't be read (Claude closed to the tray, minimized, the sidebar hidden, a changed layout):
             # the last reading, kept current by the transcripts.
-            self.last_rows = with_transcript_turns(self.last_rows, working, local, demote=True)
+            self.last_rows = with_transcript_turns(self.last_rows, counts, local, demote=True, busy=busy)
         snap.usage_behind = snap.usage is not None and self.chat_ran_at > self.usage.seen_at
         # Which sessions are open in Claude's panes comes from their headers, not the sidebar: taken from every complete
         # reading, rows readable or not (reported 2026-11-25: with Claude 6's sidebar unreadable, the open list froze
         # empty and a permission card for the session on screen kept saying it needed you). On the chat tab only what
         # it lists can be open in front of you: a Code session's pane isn't on screen there (reported 2026-11-04).
-        if reading is not None and reading.complete:
+        # A reading with neither sidebar nor headers is Claude redrawing its page: the list from before holds for a moment
+        # (seen 2026-12-08: the session on screen flashed up as needing you on each redraw).
+        if reading is not None and reading.complete and (reading.sidebar_found or reading.open_titles):
             listed = {_norm(r.title) for r in reading.rows}            # matched like titles elsewhere (case, spacing)
             self.last_open = {t for t in reading.open_titles if _norm(t) in listed} if chat_tab else reading.open_titles
             self.open_at = now
@@ -910,8 +971,10 @@ class Monitor(threading.Thread):
         in_view = state == "visible" and claude_in_view(hwnd)
         open_titles = self.last_open if in_view else set()
         open_norm = {_norm(t) for t in open_titles}     # a pane header and a sidebar row may differ in case or spacing
+        self._let_rest(rows, ended, open_norm, now)
         diag = "rows: %s | open: %s | in view: %s | fresh: %s" % (
-            ", ".join("%s=%s%s" % (r.title[:28], r.status, "~" if hasattr(r, "cap") else "") for r in (rows or ())
+            ", ".join("%s=%s%s%s" % (r.title[:28], r.status, " (reply ended)" if r.rest else "",
+                                     "~" if hasattr(r, "cap") else "") for r in (rows or ())
                       if row_class(r) in (NEEDS, NEW, WORKING)) or "-",
             sorted(t[:28] for t in self.last_open), in_view, fresh)
         if diag != getattr(self, "_last_diag", None):
@@ -949,7 +1012,7 @@ class Monitor(threading.Thread):
                            (len(missed), time.strftime("%H:%M", time.localtime(hooked.seen_at)))))
         if sample is not None and now - sample[0] > 6 * 3600 and not getattr(self, "_said_old_sample", False):
             self._said_old_sample = True        # not a failure (Claude never promised that file): a note in the log
-            self.log("note: Claude's own usage samples stop at %s" % time.strftime("%d-%m %H:%M",
+            self.log("note: Claude's own newest usage sample is from %s" % time.strftime("%d-%m %H:%M",
                                                                                   time.localtime(sample[0])))
         # What this reading shows working again (a problem stops being said on evidence, not just by going unseen).
         if reading is not None and reading.usage and (ring is not None or reading.usage[len("Usage:"):].strip().lower()
@@ -1003,7 +1066,15 @@ class Monitor(threading.Thread):
             cls = row_class(row)
             if it.status_then is None:
                 it.status_then = row.status
-            if cls == it.kind:
+            # A question asked in a reply that has ended (nothing is pending, whatever the sidebar's label says) is
+            # finished news: no "needs you", read by looking, and let go after REST_S. Reported 2026-12-02, 2026-12-08.
+            asked = row.title in ended and is_question(it.toast.body) and cls != WORKING
+            kind = NEW if asked else it.kind
+            if asked and now - ended[row.title] >= REST_S:
+                self.consumed.add(nid)
+                del self.items[nid]
+                continue
+            if cls == kind:
                 it.caught_up = True          # the sidebar now shows this news itself
             # Claude's sidebar can lag far behind its notifications while Claude is out of view (it redraws slowly
             # in the background: seen 16 s+). So a row that simply hasn't changed since the toast arrived is stale,
@@ -1012,7 +1083,7 @@ class Monitor(threading.Thread):
             # A session the chat tab doesn't list: once you're looking at Claude (so it isn't lagging) and the Code
             # toggle's summary no longer shows anything that urgent, the news is over.
             if fresh and getattr(row, "cap", None) is not None and in_view and now - it.seen_at >= GRACE and \
-                    _RANK.get(it.kind, 0) > _RANK.get(row.cap, 0):
+                    _RANK.get(kind, 0) > _RANK.get(row.cap, 0):
                 self.consumed.add(nid)
                 del self.items[nid]
                 continue
@@ -1022,12 +1093,8 @@ class Monitor(threading.Thread):
                 del self.items[nid]
                 continue
             # News for a session you have open in front of you: Claude never marks it unread (you're looking at it),
-            # so there's no indicator to clear. Seeing it for a few seconds is reading it. The same goes for a question
-            # a session asked in its last reply (its turn has ended, so nothing is pending: no permission, no
-            # "Awaiting input"). Reported 2026-12-02: such a question stayed after the session was opened.
-            asked = it.kind == NEEDS and transcripts_read and row.title in local and row.title not in working and \
-                cls != NEEDS and not is_permission(it.toast.body)
-            if (it.kind == NEW or asked) and _norm(row.title) in open_norm:
+            # so there's no indicator to clear. Seeing it for a few seconds is reading it.
+            if kind == NEW and _norm(row.title) in open_norm:
                 if it.viewed_since is None:
                     it.viewed_since = now
                 if now - it.viewed_since >= GRACE:
@@ -1039,7 +1106,7 @@ class Monitor(threading.Thread):
             else:
                 it.viewed_since = None
             if toasted.get(id(row)) != NEEDS:
-                toasted[id(row)] = it.kind
+                toasted[id(row)] = kind
             by_row.setdefault(id(row), []).append(it)
 
         # ----- count sidebar sessions -----
@@ -1075,7 +1142,7 @@ class Monitor(threading.Thread):
                 cls = NEEDS
             elif tk == NEW and cls not in (NEEDS, NEW):
                 cls = NEW
-            if cls == NEW and r.title in busy:
+            if cls == NEW and r.title in busy and (r.held or classify_status(r.status) == WORKING):
                 cls = WORKING                # its turn ended but what it started still runs: finished once that's done
             its = by_row.get(id(r), [])
             if cls == NEEDS:
@@ -1094,8 +1161,10 @@ class Monitor(threading.Thread):
                 snap.finished += 1
                 it = its[0] if its else None
                 detail = it.toast.body if it is not None else r.status
-                cards.append(model.Card(r.title, model.FINISHED, " ".join(detail.split()), r.title,
-                                        when=it.toast.created if it is not None else 0.0,
+                when = it.toast.created if it is not None else 0.0
+                if it is None and r.rest is not None:
+                    detail, when = "Its reply asks you something", ended.get(r.title, 0.0)
+                cards.append(model.Card(r.title, model.FINISHED, " ".join(detail.split()), r.title, when=when,
                                         toast_id=it.toast.id if it is not None else None))
             elif cls == WORKING:
                 snap.working += 1
@@ -1107,7 +1176,10 @@ class Monitor(threading.Thread):
         # On the chat tab, the Code toggle's summary ("Code, awaiting your input") covers sessions it doesn't list.
         if reading is not None and reading.mode_found and reading.code_selected is False:
             agg = classify_status(reading.aggregate) if reading.aggregate else None
-            if agg == NEEDS and snap.needs_me == 0:
+            # ... unless it may only mean a question left by a reply that has ended (which counts as news above, if new)
+            if agg == NEEDS and any(r.rest is not None for r in rows or ()):
+                pass
+            elif agg == NEEDS and snap.needs_me == 0:
                 snap.needs_me = 1
                 cards.append(model.Card("Claude Code", model.WAITING, "A session is awaiting your input"))
             elif agg == NEW and snap.finished == 0 and busy:
@@ -1142,7 +1214,13 @@ class Monitor(threading.Thread):
             # question asked in its last reply (its turn has ended) is read the same way, as for one with a row.
             code = next((t for t in code_titles if toast_matches(it.toast.title, t)), None)
             chat = transcripts_read and not is_permission(it.toast.body) and (
-                code is None or (code in local and code not in working))
+                code is None or (code in ended and is_question(it.toast.body)))
+            asked = chat and code is not None    # a Code session's question from a reply that has ended: finished news
+            if asked and now - ended[code] >= REST_S:
+                for nid in [n for n, other in self.items.items() if other is it]:
+                    self.consumed.add(nid)
+                    del self.items[nid]
+                continue
             if seen is not None:
                 if it.kind == NEEDS and not chat:
                     if _norm(seen) not in {_norm(t) for t in snap.open_needs}:     # once, however it's spelled
@@ -1165,6 +1243,11 @@ class Monitor(threading.Thread):
                 continue
             it.viewed_since = None
             kind, detail = card_content(it.toast.body, False)
+            if asked:
+                snap.finished += 1
+                cards.append(model.Card(it.toast.title, model.FINISHED, detail, it.toast.title,
+                                        when=it.toast.created, toast_id=it.toast.id))
+                continue
             stop = next((s for t, s in limit_stops.items() if toast_matches(it.toast.title, t)), None)
             if (full or stop) and kind in (model.WAITING, model.PROBLEM):
                 snap.paused += 1                 # the generic "waiting for your input" of a session at the limit

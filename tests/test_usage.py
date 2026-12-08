@@ -30,6 +30,7 @@ def five_hour(u):
 
 
 def iso(epoch):
+    epoch = round(epoch, 3)                 # x.9996 s is the next second, not .000 of this one
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(epoch)) + ".%03dZ" % int(round((epoch % 1) * 1000) % 1000)
 
 
@@ -267,8 +268,115 @@ class Watching(unittest.TestCase):
         t = U.TranscriptUsage(self.root)
         t.poll(now)
         self.assertEqual(t.background(now), {})
-        os.utime(agent, (now - 5, now - 5))                                 # a follow-up message woke it up
-        self.assertEqual(t.background(now), {"Claude mini": 1})
+        os.utime(agent, (now - 5, now - 5))                                 # only rewritten: it still did nothing
+        self.assertEqual(t.background(now), {})
+        self.write("proj-a/one/subagents/agent-a1.jsonl", reply(now - 5, 900, "5m", sidechain=True))
+        self.assertEqual(t.background(now), {"Claude mini": 1})             # a follow-up message woke it up
+
+    def test_old_files_rewritten_today_arent_at_work(self):
+        # Seen 2026-12-08: opening a session from September rewrote its sub-agents' files ("3 in the background").
+        now = time.time()
+        old = now - 70 * 86400
+        os.makedirs(os.path.join(self.root, "proj-a", "one", "subagents"))
+        self.write("proj-a/one/subagents/agent-a1.jsonl", reply(old + 60, 900, "5m", sidechain=True))
+        self.write("proj-a/one.jsonl", '{"type":"custom-title","customTitle":"Old one"}', self.launched_agent(old, "a1"),
+                   reply(old + 90, 5000, "1h"))                             # and its turn was never finished
+        t = U.TranscriptUsage(self.root)
+        t.poll(now)
+        self.assertEqual((t.background(now), t.working(now), t.working_counts(now)), ({}, set(), {}))
+
+    def test_a_stopped_task_is_over_without_a_notice(self):
+        # Seen 2026-12-08: a background command Claude stopped itself counted as running for 15 more minutes.
+        now = time.time()
+        out = os.path.join(self.root, "b1.output")
+        self.write("b1.output", "x")
+
+        def stopped(tid, kind="user", message="Successfully stopped task: b1 (sleep 20)"):
+            return json.dumps({"type": kind, "isSidechain": False, "timestamp": iso(time.time()),
+                               "toolUseResult": {"message": message, "task_id": tid, "task_type": "local_bash"},
+                               "message": {"role": "user", "content": []}}, separators=(",", ":"))
+        self.write("proj-a/one.jsonl", '{"type":"custom-title","customTitle":"Claude mini"}',
+                   self.launched_command(now - 30, "b1", out), stopped("b1", message="No stopped task"),
+                   stopped("b1", kind="assistant"), stopped("b2"))
+        t = U.TranscriptUsage(self.root)
+        t.poll(now)
+        self.assertEqual(t.background(now), {"Claude mini": 1})            # none of those stopped b1
+        time.sleep(0.05)
+        self.write("proj-a/one.jsonl", stopped("b1"))
+        t.poll(now + U.SCAN_EVERY + 1)
+        self.assertEqual(t.background(now), {})
+
+    def test_only_the_session_at_work_counts_among_namesakes(self):
+        now = time.time()
+        title = '{"type":"custom-title","customTitle":"Fork"}'
+        for i in range(4):
+            self.write("proj-a/s%d.jsonl" % i, title, '{"type":"user","uuid":"u%d"}' % i, reply(now - 60, 100, "1h"),
+                       self.stop(now - 50))
+        self.write("proj-a/s1.jsonl", reply(now - 20, 100, "1h"))           # a turn under way
+        self.write("proj-a/s2.jsonl", self.launched_agent(now - 55, "a1"))  # background work
+        t = U.TranscriptUsage(self.root)
+        t.poll(now)
+        self.assertEqual(t.working_counts(now), {"Fork": 2})
+
+    # ----- which replies have ended, with nothing pending -----
+    @staticmethod
+    def stop(at):
+        return json.dumps({"type": "system", "subtype": "stop_hook_summary", "isSidechain": False, "timestamp": iso(at)},
+                          separators=(",", ":"))
+
+    def ended(self, now, *lines, **later):
+        self.write("proj-a/one.jsonl", '{"type":"custom-title","customTitle":"Deploy"}', *lines)
+        t = U.TranscriptUsage(self.root, self.records)
+        t.poll(now)
+        return {k: round(now - at) for k, at in t.ended(now).items()}
+
+    def test_a_reply_has_ended_once_its_stop_hook_ran(self):
+        now = time.time()
+        self.assertEqual(self.ended(now, reply(now - 100, 5000, "1h"), self.stop(now - 90)), {"Deploy": 90})
+
+    def test_a_turn_waiting_on_you_hasnt_ended_however_long_it_waits(self):
+        now = time.time()
+        self.assertEqual(self.ended(now, reply(now - 9000, 5000, "1h"), self.stop(now - 8900),
+                                    reply(now - 8000, 5100, "1h")), {})     # it asked for a permission 2 h ago
+
+    def test_an_interrupted_turn_has_ended(self):
+        now = time.time()
+        self.assertEqual(self.ended(now, reply(now - 100, 5000, "1h"), json.dumps(
+            {"type": "user", "isSidechain": False, "timestamp": iso(now - 80), "message": {
+                "role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}})), {"Deploy": 80})
+
+    def test_unfinished_background_work_keeps_a_reply_from_counting_as_ended(self):
+        # A sub-agent may be waiting on your permission, writing nothing: longer than the 15 minutes it counts as working.
+        now = time.time()
+        launch = now - U.TURN_QUIET_S - 600
+        lines = [reply(launch - 5, 5000, "1h"), self.launched_agent(launch, "a1"), self.stop(launch + 5)]
+        self.assertEqual(self.ended(now, *lines), {})
+        self.assertEqual(self.ended(now, self.notice(now - 20, "a1")), {"Deploy": round(now - launch - 5)})
+
+    def test_a_session_at_the_usage_limit_hasnt_ended(self):
+        now = time.time()
+        refused = json.dumps({"type": "assistant", "isSidechain": False, "timestamp": iso(now - 60),
+                              "isApiErrorMessage": True, "error": "rate_limit",
+                              "apiErrorParams": {"rate_limit_info": {"resetsAt": now + 900}},
+                              "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "limit"}]}})
+        self.assertEqual(self.ended(now, reply(now - 600, 5000, "1h"), self.stop(now - 590), refused), {})
+
+    def test_namesakes_must_all_have_ended(self):
+        now = time.time()
+        self.write("proj-b/two.jsonl", '{"type":"custom-title","customTitle":"Deploy"}', '{"type":"user","uuid":"u2"}',
+                   reply(now - 30, 5000, "1h"))
+        self.assertEqual(self.ended(now, '{"type":"user","uuid":"u1"}', reply(now - 100, 5000, "1h"),
+                                    self.stop(now - 90)), {})
+
+    def test_an_abandoned_branch_doesnt_keep_its_session_open(self):
+        # Rewinding carries a session on in a new transcript; the old one may end mid-turn for good.
+        now = time.time()
+        folder = os.path.join(self.records, "claude_x", "claude-code-sessions", "a")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "local_1.json"), "w", encoding="utf-8") as fh:
+            json.dump({"cliSessionId": "one", "priorCliSessionIds": ["zero"]}, fh)
+        self.write("proj-a/zero.jsonl", '{"type":"custom-title","customTitle":"Deploy"}', reply(now - 300, 5000, "1h"))
+        self.assertEqual(self.ended(now, reply(now - 100, 5000, "1h"), self.stop(now - 90)), {"Deploy": 90})
 
     def test_background_work_that_went_quiet_isnt_counted(self):
         # A task that crashed, or one waiting on nothing we can see, writes nothing more: after TURN_QUIET_S it drops.

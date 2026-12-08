@@ -111,7 +111,8 @@ The "blob" is Claude Code's pixel critter standing on your desktop (no backgroun
 The whole area around the critter is clickable and hoverable, not just its pixels.
 
 Highest priority wins. A state clears when Claude's own indicator clears (you answer, open the session, ...), never
-on a timer. Sleeping is the one exception, on purpose: it follows the prompt caches' lifetime (an hour, or five
+on a timer. There are two exceptions, on purpose. A question left at the end of a finished reply is let go after an
+hour (see **"Awaiting input" on a finished reply** under Limitations). And sleeping follows the prompt caches' lifetime (an hour, or five
 minutes, after each session's last request), since that's what it tells you about. It only sleeps when the transcripts
 could be read, so an empty Context list really means every cache has expired.
 
@@ -287,7 +288,7 @@ arms and four legs), with its own loop for every state:
 ## Statuses found in recon
 
 Per session (from the sidebar, read via UI Automation): **Awaiting input** (permission, question and plan approval all
-show as this), **Awaiting answer**, **Unread response** (the blue dot), **Running**, **Using the browser**, **Idle**,
+show as this; since Claude 18 also some finished replies, see Limitations), **Awaiting answer**, **Unread response** (the blue dot), **Running**, **Using the browser**, **Idle**,
 **Done**, **Archived**. Also recognised if they appear: Needs input, Needs you, Waiting on you, Waiting for your answer,
 Plan ready for review, Needs your approval · <tool>, and anything with failed/error/problem. On older Claude versions
 (a status icon of its own) unknown labels are shown as a problem, not ignored; since 5.11 any other text is a subtitle
@@ -339,8 +340,10 @@ Details: [RECON.md](RECON.md).
   run. Its transcript records each launch (a tool result with `backgroundTaskId`, or a sub-agent's `async_launched`)
   and, when one ends, an enqueued `<task-notification>` with the same task id. Until then the session counts as
   working, and its "finished" news waits (the critter celebrates once the last one is done). Needs-you is never
-  held. A sub-agent written to again after its notice was resumed and runs again. A task that writes nothing (its
-  output file, or the sub-agent's transcript) for 15 minutes stops counting, so a crashed one can't keep the critter
+  held. A task Claude stops itself gets no notice; the result of stopping it ends it. A sub-agent with new records
+  after its notice was resumed and runs again (Claude sometimes rewrites old files whole, so a transcript's own records
+  count, not its file date). If several sessions share a title, only as many of them count as are at work. A task that
+  writes nothing (its output file, or the sub-agent's transcript) for 15 minutes stops counting, so a crashed one can't keep the critter
   busy. A command that prints forever, such as a dev server, keeps it working while it prints. The panel's top line
   says how many run ("1 working · 2 in the background"), and the diagnostic log notes each change ("in the
   background: ..."). On the chat tab, Claude's "Code, unread activity" summary is also held while any session has
@@ -362,11 +365,19 @@ Details: [RECON.md](RECON.md).
   tell you more than a glance at Claude, and chats running on the chat tab don't make it work either.
 - **A chat's question** ("Claude needs your input to continue") does show as a card. A chat has no status to say
   it was answered, and Claude never takes the notification out of Action Center. So the card goes once you've had
-  that chat open in front of you for 3 seconds (or click it). The same goes for a question a Code session asked at
-  the end of its reply ("want me to commit ...?"): its turn has ended, so nothing is waiting. A permission request,
-  or a question Claude shows as "Awaiting input" while the turn is still under way, stays until it's answered. This
-  needs Claude Code's transcripts to tell these apart; without them, nothing is cleared by looking. If Claude
-  renames a chat after its notification, the titles no longer match and only a click clears the card.
+  that chat open in front of you for 3 seconds (or click it). If Claude renames a chat after its notification, the
+  titles no longer match and only a click clears the card.
+- **"Awaiting input" on a finished reply (Claude 18, 2026-12-08):** Claude now judges each finished reply, and if it
+  thinks the reply left something for you to answer, the sidebar says "Awaiting input" until you reply, even after you
+  open the session. Nothing is really waiting, so the critter shows such a session as **Finished** ("Its reply asks you
+  something", or the question itself if Claude sent a notification). It goes once you've had the session open in front
+  of you for 3 seconds, or an hour after the reply if you never open it. A permission, a plan or a question asked while
+  the turn is still under way stays "needs you" until it's answered, however long that takes. The session's transcript
+  tells the two apart: the turn has ended, nothing it started in the background is unfinished, and it isn't stopped at
+  the usage limit. If several sessions share a title, all of them must have ended. A cloud session has no transcript
+  here, so its "Awaiting input" always counts as needing you. Without the transcripts, the same goes for every session,
+  and no question is cleared by looking. What you've already seen is kept in memory only: after a restart, a question
+  less than an hour old shows once more.
 - **Usage while chatting:** chats report no usage anywhere the critter can read. Claude Code writes a reading only
   when a Code session finishes a reply, Claude's own samples are rare, and the ring sits only beside a Code
   session. So once a chat is seen running after the last reading, the panel's usage heading says "may be behind:

@@ -85,7 +85,7 @@ def parse_caption(text):
 
 
 class Row(object):
-    __slots__ = ("status", "title", "offscreen", "beside", "env", "env_state", "texts")
+    __slots__ = ("status", "title", "offscreen", "beside", "env", "env_state", "texts", "rest", "held")
 
     def __init__(self, status, title, offscreen, beside=False, env=None, env_state=None):
         self.status, self.title, self.offscreen = status, title, offscreen
@@ -95,6 +95,8 @@ class Row(object):
         # Claude 5.11+ layout: the row's texts after its title that could be its status (a status and a subtitle such
         # as "Includes an artifact" look alike there; monitor.plain_status tells them apart). None in other layouts.
         self.texts = None
+        self.rest = None                # what the row really amounts to, where its label says more (monitor.row_class)
+        self.held = False               # its turn ended but background work it started still runs
 
     def __repr__(self):
         return "Row(%r, %r)" % (self.status, self.title)

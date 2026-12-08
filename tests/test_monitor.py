@@ -117,6 +117,12 @@ class FakeTranscripts(object):
     def background(self, now=None):
         return dict(self.world.background)
 
+    def working_counts(self, now=None):
+        return self.world.counts or {t: 1 for t in set(self.world.working) | set(self.world.background)}
+
+    def ended(self, now=None):
+        return {t: at for t, at in self.world.ended.items() if t not in self.world.working}
+
 
 class FakeHistory(object):
     def __init__(self, world):
@@ -141,6 +147,8 @@ class World(object):
         self.limit_stops = {}     # session title -> its last request, refused at the usage limit
         self.sample = None        # Claude's own newest usage sample: (when, {"5-hour": pct, "weekly": pct})
         self.working = set()      # titles of sessions whose transcript shows a turn under way
+        self.counts = None        # title -> how many sessions of that title work (None: one per working title)
+        self.ended = {}           # title -> when its last turn ended, nothing pending
         self.background = {}      # title -> sub-agents / background commands it started that still run
         self.local = set()        # titles of the local sessions the transcripts speak for
         self.last_activity = None  # when any session last made a request
@@ -966,22 +974,189 @@ class MonitorScenarios(unittest.TestCase):
             w.open = []
             self.assertEqual(self.poll().needs_me, 1, body)
 
-    def test_a_question_asked_at_the_end_of_a_turn_is_read_once_opened(self):
+    def test_a_question_asked_at_the_end_of_a_turn_is_finished_news_read_once_opened(self):
         # Reported 2026-12-02: a session ended its reply with a question ("want me to commit ...?"); the card stayed
-        # after the session was opened. Its turn has ended, nothing is pending: looking at it is reading it.
+        # after the session was opened. Its turn has ended, nothing is pending: looking at it is reading it. And it
+        # isn't "waiting for you" (reported 2026-12-08), it finished.
         w = self.world
-        w.rows, w.local = [("Parakeet model word recognition", "Idle")], {"Parakeet model word recognition"}
+        name = "Parakeet model word recognition"
+        w.rows, w.local, w.ended = [(name, "Idle")], {name}, {name: self.clock.t}
         self.poll()
-        w.toast("SwapnilAKale/Confab · Parakeet model word recognition",
-                "want me to commit the word-list and updater work to main?")
+        w.toast("SwapnilAKale/Confab \u00b7 " + name, "want me to commit the word-list and updater work to main?")
         s = self.poll()
-        self.assertEqual((s.needs_me, [c.title for c in s.cards]), (1, ["Parakeet model word recognition"]))
-        w.open = ["Parakeet model word recognition"]     # already open when it finished: its row stays Idle
+        self.assertEqual((s.level, s.needs_me, s.finished, [(c.title, c.kind) for c in s.cards]),
+                         (model.NEW, 0, 1, [(name, model.FINISHED)]))
+        s = self.look_then_leave(name)                  # already open when it finished: its row stays Idle
+        self.assertEqual((s.level, s.cards), (model.IDLE, []))
+
+    # ----- "Awaiting input" on a reply that has ended (Claude 18, reported 2026-12-08) -----
+    def left_a_question(self):
+        w = self.world
+        w.rows = [("Python or C++ A plus B file", "Awaiting input"), ("Other", "Idle")]
+        w.local = {"Python or C++ A plus B file", "Other"}
+        w.ended = {"Python or C++ A plus B file": self.clock.t, "Other": self.clock.t - 9000}
+        return self.poll()
+
+    def test_awaiting_input_on_an_ended_reply_is_finished_not_waiting(self):
+        s = self.left_a_question()
+        self.assertEqual((s.level, s.needs_me, s.finished), (model.NEW, 0, 1))
+        self.assertEqual([(c.title, c.kind, c.detail) for c in s.cards],
+                         [("Python or C++ A plus B file", model.FINISHED, "Its reply asks you something")])
+
+    def test_it_clears_once_opened_though_claude_keeps_the_label(self):
+        self.left_a_question()
+        s = self.look_then_leave("Python or C++ A plus B file")
+        self.assertEqual((s.level, s.finished, s.cards), (model.IDLE, 0, []))
+        self.assertEqual(self.poll(600).level, model.IDLE)        # and it doesn't come back
+
+    def test_a_glance_doesnt_clear_it(self):
+        self.left_a_question()
+        for _ in range(3):
+            s = self.look_then_leave("Python or C++ A plus B file", 1)
+        self.assertEqual(s.finished, 1)
+
+    def test_it_is_let_go_after_an_hour_even_if_never_opened(self):
+        self.left_a_question()
+        self.assertEqual(self.poll(M.REST_S - 60).finished, 1)
+        s = self.poll(120)
+        self.assertEqual((s.level, s.cards), (model.IDLE, []))
+
+    def test_its_notification_is_let_go_too(self):
+        # with a sidebar row, and without one
+        for rows in ([("Deploy", "Idle")], [("Other", "Idle")]):
+            self.tearDown()
+            self.setUp()
+            w = self.world
+            w.rows, w.local, w.ended = rows, {"Deploy", "Other"}, {"Deploy": self.clock.t}
+            self.poll()
+            w.toast("Deploy", "Should I deploy now?")
+            s = self.poll()
+            self.assertEqual((s.needs_me, s.finished, [c.kind for c in s.cards]), (0, 1, [model.FINISHED]), rows)
+            s = self.poll(M.REST_S)
+            self.assertEqual((s.level, s.cards), (model.IDLE, []), rows)
+
+    def test_a_new_turn_that_leaves_another_question_shows_again(self):
+        w = self.world
+        self.left_a_question()
+        self.look_then_leave("Python or C++ A plus B file")
+        w.working = {"Python or C++ A plus B file"}
+        w.rows = [("Python or C++ A plus B file", "Running")]
+        self.assertEqual(self.poll().working, 1)
+        w.working, w.ended = set(), {"Python or C++ A plus B file": self.clock.t + 1}
+        w.rows = [("Python or C++ A plus B file", "Awaiting input")]
+        self.assertEqual(self.poll().finished, 1)
+
+    def test_a_real_prompt_stays_however_long_and_however_often_you_look(self):
+        # Its turn hasn't ended (not in `ended`), even long after it last wrote anything (not "working" either).
+        w = self.world
+        w.rows, w.local = [("Deploy", "Awaiting input")], {"Deploy"}
+        self.assertEqual(self.poll().needs_me, 1)
+        self.assertEqual(self.look_then_leave("Deploy").needs_me, 1)
+        s = self.poll(5 * M.REST_S)
+        self.assertEqual((s.needs_me, [c.kind for c in s.cards]), (1, [model.WAITING]))
+
+    def test_a_permission_asked_after_the_reply_ended_still_needs_you(self):
+        self.left_a_question()
+        self.world.toast("Python or C++ A plus B file", "Allow Claude to run npm test?")
         self.poll()
-        self.poll(M.GRACE + 1)
-        w.open = []
+        s = self.look_then_leave("Python or C++ A plus B file")
+        self.assertEqual((s.needs_me, [c.kind for c in s.cards]), (1, [model.PERMISSION]))
+
+    def test_an_error_label_on_an_ended_reply_is_still_a_problem(self):
+        w = self.world
+        w.rows, w.local, w.ended = [("Deploy", "Connection lost")], {"Deploy"}, {"Deploy": self.clock.t}
         s = self.poll()
-        self.assertEqual((s.level, s.needs_me, s.cards), (model.IDLE, 0, []))
+        self.assertEqual((s.needs_me, [c.kind for c in s.cards]), (1, [model.PROBLEM]))
+        self.assertEqual(self.look_then_leave("Deploy").needs_me, 1)
+
+    def test_a_cloud_session_awaiting_input_still_needs_you(self):
+        w = self.world
+        w.rows, w.ended = [("Visitor analytics", "Awaiting input", "Cloud")], {"Visitor analytics": self.clock.t}
+        self.assertEqual(self.poll().needs_me, 1)
+
+    def test_without_the_transcripts_awaiting_input_needs_you(self):
+        self.left_a_question()
+        self.m.transcripts.ok = False
+        self.assertEqual(self.poll().needs_me, 1)
+
+    def test_what_you_saw_is_remembered_across_a_transcript_hiccup(self):
+        self.left_a_question()
+        self.look_then_leave("Python or C++ A plus B file")
+        self.m.transcripts.ok = False
+        self.poll()
+        self.m.transcripts.ok = True
+        self.assertEqual(self.poll().level, model.IDLE)
+
+    def test_it_stays_cleared_on_the_chat_tab(self):
+        w = self.world
+        self.left_a_question()
+        self.look_then_leave("Python or C++ A plus B file")
+        w.sidebar_visible, w.chat_tab = False, True
+        w.chat_rows = [("Weather today", "Idle")]
+        for w.aggregate in ("", "awaiting your input"):
+            s = self.poll()
+            self.assertEqual((s.level, s.cards), (model.IDLE, []), w.aggregate)
+
+    def test_the_critter_dozes_with_such_a_question_left(self):
+        self.left_a_question()
+        self.assertFalse(self.poll().asleep)
+        self.assertTrue(self.poll(M.REST_S).asleep)
+
+    # ----- small flashes seen in the same log -----
+    def test_one_busy_session_doesnt_make_its_namesakes_work(self):
+        # Seen 2026-12-08: "7 working" for one busy session among seven of the same name.
+        w = self.world
+        w.rows = [("Fork", "Idle")] * 7
+        w.local, w.background = {"Fork"}, {"Fork": 3}
+        s = self.poll()
+        self.assertEqual((s.working, s.background), (1, 3))
+        w.rows = [("Fork", "Idle"), ("Fork", "Unread response"), ("Fork", "Idle")]      # the busy one's news waits
+        s = self.poll()
+        self.assertEqual((s.working, s.finished), (1, 0))
+        w.rows = [("Fork", "Running"), ("Fork", "Unread response")]                     # another one's doesn't
+        s = self.poll()
+        self.assertEqual((s.working, s.finished), (1, 1))
+        w.counts = {"Fork": 2}
+        w.rows = [("Fork", "Idle")] * 7
+        self.assertEqual(self.poll().working, 2)
+
+    def test_a_row_still_loading_is_nothing(self):
+        # Seen 2026-12-08: a brand-new session's row read "Running", its icon "Loading": 2 s of "needs you".
+        self.world.rows = [("Running", "Loading")]
+        s = self.poll()
+        self.assertEqual((s.level, s.cards, s.warnings), (model.IDLE, [], []))
+
+    def test_leaving_the_chat_tab_doesnt_blink(self):
+        # For a moment the switch says Code while the sidebar still lists the chats.
+        w = self.world
+        w.rows, w.local = [("Deploy", "Awaiting input")], {"Deploy"}
+        self.poll()
+        w.sidebar_visible, w.chat_tab, w.chat_rows = False, True, [("Weather today", "Running"), ("Recipes", "Idle")]
+        self.assertEqual(self.poll().needs_me, 1)
+        w.sidebar_visible, w.chat_tab = True, False
+        code, w.rows = w.rows, [("Weather today", "Running"), ("Recipes", "Idle")]
+        s = self.poll()
+        self.assertEqual((s.needs_me, s.working), (1, 0))
+        self.assertEqual([r.title for r in self.m.code_rows], ["Deploy"])
+        w.rows = code
+        self.assertEqual(self.poll().needs_me, 1)
+
+    def test_a_list_that_stays_is_the_code_tabs(self):
+        w = self.world
+        w.sidebar_visible, w.chat_tab, w.chat_rows = False, True, [("Deploy", "Idle")]
+        self.poll()
+        w.sidebar_visible, w.chat_tab, w.rows = True, False, [("Deploy", "Awaiting input")]
+        self.poll()
+        self.assertEqual(self.poll(M.SWITCH_S + 1).needs_me, 1)
+
+    def test_a_redraw_doesnt_flash_the_session_on_screen(self):
+        w = self.world
+        w.rows, w.open = [("Deploy", "Awaiting input"), ("Other", "Idle")], ["Deploy"]
+        self.assertEqual(self.poll().needs_me, 0)
+        w.sidebar_visible, w.open = False, []              # neither rows nor headers: Claude is redrawing its page
+        self.assertEqual(self.poll().needs_me, 0)
+        w.sidebar_visible = True                           # rows but no header: you left the session
+        self.assertEqual(self.poll().needs_me, 1)
 
     def look_then_leave(self, title, seconds=M.GRACE + 1):
         self.world.open = [title]
@@ -998,19 +1173,9 @@ class MonitorScenarios(unittest.TestCase):
         w.toast("Deploy", "Which environment: staging or production?")
         self.assertEqual(self.look_then_leave("Deploy").needs_me, 1)
 
-    def test_a_question_shown_awaiting_input_is_not_read_by_looking(self):
-        # Even if the transcript has caught up with nothing, "Awaiting input" means Claude is waiting on you.
-        w = self.world
-        w.rows, w.local = [("Deploy", "Awaiting input")], {"Deploy"}
-        self.poll()
-        w.toast("Deploy", "Which environment: staging or production?")
-        s = self.look_then_leave("Deploy")
-        # the card still carries the question itself (not just the row's "Awaiting input"): the notification was kept
-        self.assertEqual((s.needs_me, [c.detail for c in s.cards]), (1, ["Which environment: staging or production?"]))
-
     def test_a_permission_request_with_a_sidebar_row_is_not_read_by_looking(self):
         w = self.world
-        w.rows, w.local = [("Deploy", "Idle")], {"Deploy"}
+        w.rows, w.local, w.ended = [("Deploy", "Idle")], {"Deploy"}, {"Deploy": self.clock.t}
         self.poll()
         w.toast("Deploy", "Allow Claude to run npm test?")
         self.assertEqual(self.look_then_leave("Deploy").needs_me, 1)
@@ -1018,13 +1183,15 @@ class MonitorScenarios(unittest.TestCase):
     def test_without_the_transcripts_no_question_is_read_by_looking(self):
         # An ordinary question, for a session with a row and for one without (a chat, as far as we could tell).
         w = self.world
-        w.rows, w.local = [("Parakeet", "Idle")], {"Parakeet"}
+        w.rows, w.local = [("Parakeet", "Idle")], {"Parakeet", "Rowless"}
+        w.ended = {"Parakeet": self.clock.t, "Rowless": self.clock.t}
         self.poll()
         self.m.transcripts.ok = False
         w.toast("Parakeet", "want me to commit the word-list?")
         w.toast("Weather chat", "Claude needs your input to continue")
-        self.assertEqual(self.look_then_leave("Parakeet").needs_me, 2)
-        self.assertEqual(self.look_then_leave("Weather chat").needs_me, 2)
+        w.toast("Rowless", "want me to deploy now?")            # a Code session without a sidebar row
+        for title in ("Parakeet", "Weather chat", "Rowless"):
+            self.assertEqual(self.look_then_leave(title).needs_me, 3, title)
 
     def test_a_look_from_before_a_chat_became_unreadable_does_not_count(self):
         # A chat looked at for a moment, then the transcripts couldn't be read for a while (nothing is read by looking
@@ -1055,22 +1222,34 @@ class MonitorScenarios(unittest.TestCase):
         s = self.poll()
         self.assertEqual((s.needs_me, [c.title for c in s.cards]), (1, ["Deploy"]))
 
-    def test_a_look_from_before_the_session_got_busy_again_does_not_count(self):
-        # A session without a sidebar row: looked at for a moment, then it carried on working while you stayed; once
-        # its turn ends again, reading its question takes a fresh look.
-        w = self.world
-        w.rows, w.local = [("Other", "Idle")], {"Other", "Deploy"}
-        self.poll()
-        w.toast("Deploy", "want me to deploy now?")
-        w.open = ["Deploy"]
-        self.poll()
-        self.poll(2)                                   # 2 s of looking
-        w.working = {"Deploy"}
-        self.poll(5)                                   # it's working again
-        w.working = set()
-        self.poll(0.5)                                 # its turn ended: only half a second of looking since
-        w.open = []
-        self.assertEqual(self.poll().needs_me, 1)
+    def test_a_look_from_before_does_not_count(self):
+        # 2 s of looking, an interruption, half a second more: not read. Interrupted by the session working again, by
+        # its sidebar row going away, or by the transcripts being unreadable; with a sidebar row and without one.
+        def works(w, on):
+            w.working = {"Deploy"} if on else set()
+
+        def row_goes(w, on):
+            w.rows = [("Other", "Idle")]                   # gone for good: notification only from then on
+
+        def unreadable(w, on):
+            self.m.transcripts.ok = not on
+        for what, rows in ((works, 1), (works, 0), (row_goes, 1), (unreadable, 1), (unreadable, 0)):
+            self.tearDown()
+            self.setUp()
+            w = self.world
+            w.rows = [("Other", "Idle")] + [("Deploy", "Idle")] * rows
+            w.local, w.ended = {"Other", "Deploy"}, {"Deploy": self.clock.t}
+            self.poll()
+            w.toast("Deploy", "want me to deploy now?")
+            w.open = ["Deploy"]
+            self.poll()
+            self.poll(2)
+            what(w, True)
+            self.poll(5 if what is not row_goes else 0.5)
+            what(w, False)
+            self.poll(0.5)
+            w.open = []
+            self.assertEqual(self.poll().finished, 1, (what.__name__, rows))
 
     def test_a_question_still_pending_is_not_read_by_looking(self):
         # A question asked mid-turn (Claude shows "Awaiting input", the turn is still under way) waits for an answer.

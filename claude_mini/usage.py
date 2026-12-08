@@ -53,6 +53,21 @@ def _text_of(content):
     return ""
 
 
+def last_record_at(lines):
+    """When the newest message or request in these transcript lines was made (None if none says). Claude sometimes
+    rewrites old transcripts whole, so a file's own date doesn't tell when its session last did anything. Seen
+    2026-12-08: opening a session from September rewrote its sub-agents' files, and they were taken for running."""
+    for line in reversed(lines):
+        if '"timestamp"' not in line:
+            continue
+        o = _json(line)
+        if isinstance(o, dict) and o.get("type") in ("user", "assistant", "api-request"):
+            at = _epoch(o.get("timestamp"))
+            if at is not None:
+                return at
+    return None
+
+
 def _epoch(iso):
     if not iso:
         return None
@@ -312,6 +327,7 @@ class TranscriptUsage(object):
         self.bg_read = {}           # main transcript path -> how far it was looked through for them
         self.bg = {}                # main transcript path -> {task id: {"kind", "at", "file"}}
         self.bg_done = {}           # task id -> when its newest completion notice came (any transcript: ids are unique)
+        self.agent_at = {}          # sub-agent transcript -> ((mtime, size), when its newest record was made)
         self.ok = True              # the transcripts folder could be read last time
         self.records_ok = True      # ... and Claude's session records
         self.next_scan = 0.0
@@ -379,7 +395,8 @@ class TranscriptUsage(object):
             info = self.sessions.setdefault(path, {"title": None, "last_at": None, "ttl": None, "tokens": None,
                                                    "window": None, "hook_pct": None, "check": None, "mtime": None,
                                                    "model": None, "root": None, "compacted": False,
-                                                   "limit_stop": None, "turn_open": False, "turn_ends": []})
+                                                   "limit_stop": None, "turn_open": False, "turn_ends": [],
+                                                   "ended_at": None, "record_at": None})
             if info["root"] is None:
                 head_title, info["root"] = self._read_head(path)
                 if info["title"] is None and not act["title"]:
@@ -400,6 +417,8 @@ class TranscriptUsage(object):
             info["limit_stop"] = act["limit_stop"]
             info["turn_open"] = act["turn_open"]
             info["turn_ends"] = act["turn_ends"]
+            info["ended_at"] = act["ended_at"]
+            info["record_at"] = act["record_at"]
             if act["compacted"]:
                 info["tokens"], info["hook_pct"] = act["tokens"], None    # the size before compacting is gone
             if ctx is not None:
@@ -409,28 +428,33 @@ class TranscriptUsage(object):
                     self.windows[info["model"]] = ctx.window   # what this model's window is, for sessions without one
         return self.latest
 
-    def contexts(self, now=None):
-        """Sessions whose prompt cache is still warm (newest first, at most MAX_CONTEXTS): their context and until when
-        the cache lives. Each request keeps a session's cache for its TTL (1 hour, or 5 minutes). A session whose
-        cache type or last request can't be read is listed with cache_until None ("cache ?") for up to the longest
-        TTL, rather than dropped or guessed."""
-        now = time.time() if now is None else now
-        # Rewinding or editing a message makes Claude carry on in a new transcript; the old one is an abandoned branch
-        # of the same sidebar session. Keep only the newest per sidebar session, as Claude's session records tell.
-        # Without a record: per conversation and title, since the new transcript copies the first message and title
-        # (a real fork copies the first message too, but Claude retitles it "(fork)"). After a compaction the copy
-        # starts at the summary instead, so only the record ties it to the old one.
+    def _current(self):
+        """(path, info) of each sidebar session's newest transcript, archived sessions left out.
+
+        Rewinding or editing a message makes Claude carry on in a new transcript; the old one is an abandoned branch
+        of the same sidebar session. Keep only the newest per sidebar session, as Claude's session records tell.
+        Without a record: per conversation and title, since the new transcript copies the first message and title
+        (a real fork copies the first message too, but Claude retitles it "(fork)"). After a compaction the copy
+        starts at the summary instead, so only the record ties it to the old one."""
         newest = {}
         for path, info in self.sessions.items():
             owner = self.owner.get(os.path.basename(path)[:-len(".jsonl")])
             key = ("session", owner) if owner else (info["root"], info["title"]) if info["root"] else path
             at = info["last_at"] or info["mtime"] or 0
             if key not in newest or at > newest[key][0]:
-                newest[key] = (at, info)
+                newest[key] = (at, path, info)
+        # archived: not coming back soon (it counts again once unarchived and used)
+        return [(path, info) for key, (_, path, info) in newest.items()
+                if not (key[0] == "session" and key[1] in self.archived)]
+
+    def contexts(self, now=None):
+        """Sessions whose prompt cache is still warm (newest first, at most MAX_CONTEXTS): their context and until when
+        the cache lives. Each request keeps a session's cache for its TTL (1 hour, or 5 minutes). A session whose
+        cache type or last request can't be read is listed with cache_until None ("cache ?") for up to the longest
+        TTL, rather than dropped or guessed."""
+        now = time.time() if now is None else now
         out = []
-        for key, (_, info) in newest.items():
-            if key[0] == "session" and key[1] in self.archived:
-                continue                    # archived: not coming back soon (it is listed again once unarchived and used)
+        for _, info in self._current():
             last = info["last_at"]
             if last is None and info["mtime"] is None:
                 continue
@@ -459,16 +483,52 @@ class TranscriptUsage(object):
 
     def working(self, now=None):
         """Titles of sessions with a turn under way: a request was made since the turn's last end (its Stop hook,
-        an interruption or a refused request), and the transcript was written within TURN_QUIET_S (a session that
+        an interruption or a refused request), and the transcript was added to within TURN_QUIET_S (a session that
         crashed mid-turn writes nothing more). Archived sessions aren't counted."""
         now = time.time() if now is None else now
-        out = set()
+        return {info["title"] for path, info in self.sessions.items() if self._turn_under_way(path, info, now)}
+
+    def _turn_under_way(self, path, info, now):
+        at = info["record_at"] or info["mtime"]
+        return bool(info["turn_open"] and at and now - at < TURN_QUIET_S and
+                    self.owner.get(os.path.basename(path)[:-len(".jsonl")]) not in self.archived)
+
+    def working_counts(self, now=None):
+        """Title -> how many sessions of that title are working: a turn under way, or background work still running.
+        Titles repeat (seven sessions called "BRIEF.md implementation end-to-end (fork)"); one of them working isn't
+        all of them working (seen 2026-12-08)."""
+        now = time.time() if now is None else now
+        out = {}
         for path, info in self.sessions.items():
-            owner = self.owner.get(os.path.basename(path)[:-len(".jsonl")])
-            if info["turn_open"] and info["mtime"] and now - info["mtime"] < TURN_QUIET_S and \
-                    owner not in self.archived:
-                out.add(info["title"])
+            archived = self.owner.get(os.path.basename(path)[:-len(".jsonl")]) in self.archived
+            if info["title"] and not archived and (
+                    self._turn_under_way(path, info, now) or
+                    self._running_tasks(self.bg.get(path) or {}, now, TURN_QUIET_S)):
+                out[info["title"]] = out.get(info["title"], 0) + 1
         return out
+
+    def ended(self, now=None):
+        """Title -> when its last turn ended, for local sessions with nothing pending: the turn is over (its Stop hook
+        ran, or you interrupted it) and nothing it started in the background is unfinished. A session waiting on a
+        permission, a plan or a question asked mid-turn isn't over: its request came after the last Stop hook (checked
+        2026-12-08 on 138 such waits in real transcripts). If several sessions share a title, all of them must be over.
+
+        Since Claude 18 the sidebar says "Awaiting input" for these too, when Claude judges that a finished reply left
+        something for you to answer, and goes on saying it until you reply."""
+        now = time.time() if now is None else now
+        out, pending = {}, set()
+        for path, info in self._current():
+            if not info["title"]:
+                continue
+            # A sub-agent may ask for a permission after the session's own turn ended, and writes nothing while it
+            # waits: here an unfinished task counts for ACTIVE_S, not just TURN_QUIET_S.
+            # One refused at the usage limit isn't over either: it's paused (limit_stops).
+            if info["turn_open"] or info["ended_at"] is None or info["limit_stop"] or \
+                    self._running_tasks(self.bg.get(path) or {}, now, ACTIVE_S):
+                pending.add(info["title"])
+            else:
+                out[info["title"]] = max(out.get(info["title"]) or 0, info["ended_at"])
+        return {t: at for t, at in out.items() if t not in pending}
 
     def background(self, now=None):
         """Title -> how many background tasks (sub-agents, background commands) it started are still running: launched
@@ -482,23 +542,10 @@ class TranscriptUsage(object):
             owner = self.owner.get(os.path.basename(path)[:-len(".jsonl")])
             # An archived or untitled session's tasks don't count, but are still forgotten in time (below).
             counts = bool(info and info["title"]) and owner not in self.archived
-            n = 0
+            n = self._running_tasks(tasks, now, TURN_QUIET_S)
             for tid, t in tasks.items():
-                try:
-                    written = os.stat(t["file"]).st_mtime if t["file"] else None
-                except OSError:
-                    written = None
-                done = self.bg_done.get(tid)
-                if done is not None and done >= t["at"] and not (
-                        t["kind"] == "agent" and written is not None and written > done + BG_DONE_SLACK):
-                    if now - max(done, written or 0) > ACTIVE_S:
-                        gone.append((tasks, tid))        # long over: forget it
-                    continue
-                quiet = now - max(t["at"], written or 0)
-                if quiet < TURN_QUIET_S:
-                    n += 1
-                elif quiet > ACTIVE_S:
-                    gone.append((tasks, tid))            # never got a notice (its session was killed): forget it
+                if now - max(t["at"], self._task_written(t) or 0, self.bg_done.get(tid) or 0) > ACTIVE_S:
+                    gone.append((tasks, tid))            # long over, or never got a notice (its session was killed)
             if n and counts:
                 out[info["title"]] = out.get(info["title"], 0) + n
         for tasks, tid in gone:
@@ -508,11 +555,43 @@ class TranscriptUsage(object):
             del self.bg[path]
         return out
 
+    def _running_tasks(self, tasks, now, quiet):
+        """How many of these background tasks are unfinished and were heard of within `quiet` seconds."""
+        n = 0
+        for tid, t in tasks.items():
+            written, done = self._task_written(t), self.bg_done.get(tid)
+            resumed = t["kind"] == "agent" and written is not None and done is not None and \
+                written > done + BG_DONE_SLACK
+            if (done is None or done < t["at"] or resumed) and now - max(t["at"], written or 0) < quiet:
+                n += 1
+        return n
+
+    def _task_written(self, t):
+        """When a background task last wrote something: a sub-agent's newest record (its file may be rewritten long
+        after, see last_record_at), a command's output file. None if that can't be told."""
+        if not t["file"]:
+            return None
+        try:
+            st = os.stat(t["file"])
+            if t["kind"] != "agent":
+                return st.st_mtime
+            key, known = (st.st_mtime, st.st_size), self.agent_at.get(t["file"])
+            if known is None or known[0] != key:
+                with open(t["file"], "rb") as fh:
+                    fh.seek(max(0, st.st_size - TAIL_BYTES))
+                    lines = fh.read().decode("utf-8", "replace").splitlines()
+                if len(self.agent_at) > 2000:
+                    self.agent_at.clear()
+                known = self.agent_at[t["file"]] = (key, last_record_at(lines))
+            return known[1]
+        except OSError:
+            return None
+
     def _read_background(self, path, size):
         """Look through what was added to a main transcript since last time for background tasks it launched
         (a tool result carrying "backgroundTaskId", or a sub-agent's "async_launched") and completion notices (an
-        enqueued "<task-notification>" naming the task id). Only the records' own fields count: a message that merely
-        quotes one isn't taken for it."""
+        enqueued "<task-notification>" naming the task id, or the result of stopping it, after which no notice comes).
+        Only the records' own fields count: a message that merely quotes one isn't taken for it."""
         start = self.bg_read.get(path)
         if start is None or start > size:
             start = max(0, size - BG_FIRST_BYTES)       # first look (or the file was rewritten): its recent part
@@ -547,6 +626,14 @@ class TranscriptUsage(object):
                 elif r.get("status") == "async_launched" and isinstance(r.get("agentId"), str):
                     tasks[r["agentId"]] = {"kind": "agent", "at": at, "file": os.path.join(
                         sid_dir, "subagents", "agent-%s.jsonl" % r["agentId"])}
+            elif b'"task_id"' in line and b"stopped task" in line:
+                # Claude stopped it: {"message": "Successfully stopped task: ...", "task_id": ...} (seen 2026-12-08)
+                o = _json(line.decode("utf-8", "replace"))
+                r = o.get("toolUseResult") if isinstance(o, dict) and o.get("type") == "user" else None
+                at = _epoch(o.get("timestamp")) if isinstance(r, dict) else None
+                if at is not None and isinstance(r.get("task_id"), str) and \
+                        str(r.get("message")).startswith("Successfully stopped task"):
+                    self.bg_done[r["task_id"]] = max(at, self.bg_done.get(r["task_id"]) or 0)
             elif b"<task-notification>" in line and b'"queue-operation"' in line:
                 o = _json(line.decode("utf-8", "replace"))
                 if not (isinstance(o, dict) and o.get("type") == "queue-operation" and o.get("operation") == "enqueue"):
@@ -625,7 +712,8 @@ class TranscriptUsage(object):
         the cache timer agreed with the API's own cache reads (check). If the tail holds neither a request nor a
         compaction (a compaction is followed by large records: reloaded files, tool lists), it looks further back."""
         act = {"title": None, "last_at": None, "ttl": None, "tokens": None, "check": None, "model": None,
-               "compacted": False, "limit_stop": None, "turn_open": False, "turn_ends": []}
+               "compacted": False, "limit_stop": None, "turn_open": False, "turn_ends": [], "ended_at": None,
+               "record_at": None}
         try:
             with open(path, "rb") as fh:
                 if size > tail:
@@ -637,7 +725,9 @@ class TranscriptUsage(object):
         usage = ctx = None
         events, last_request = [], None
         compacted_at = after_compact = None     # a compaction with no request since, and its size if /context told
-        for line in data.splitlines():
+        lines = data.splitlines()
+        act["record_at"] = last_record_at(lines)
+        for line in lines:
             # Each check parses the record and verifies its type: a reply that merely mentions these words in its
             # text isn't taken for one.
             if line.startswith('{"type":"custom-title"'):
@@ -658,8 +748,9 @@ class TranscriptUsage(object):
                         (o.get("type") == "user" and "[Request interrupted" in json.dumps(
                             (o.get("message") or {}).get("content")))):
                     act["turn_open"] = False        # the turn ended (or you stopped it)
+                    at = _epoch(o.get("timestamp"))
+                    act["ended_at"] = at or act["ended_at"]
                     if o.get("subtype") == "stop_hook_summary":
-                        at = _epoch(o.get("timestamp"))
                         if at is not None:
                             act["turn_ends"].append(at)     # its Stop hooks ran, the usage hook among them
             if '"hook_success"' in line:
